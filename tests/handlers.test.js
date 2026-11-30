@@ -1443,6 +1443,42 @@ describe('capture-livraison handler — confirmation destinataire + escrow', () 
 describe('stripe-webhook hardening', () => {
   const handler = require('../api/stripe-webhook');
 
+  test('paiement de livraison refusé : statut accepté en base et raison Stripe au journal', async () => {
+    process.env.SUPABASE_URL = 'https://fake.supabase.co';
+    process.env.SUPABASE_SERVICE_KEY = crypto.randomUUID();
+    const secretTest = crypto.randomUUID();
+    process.env.STRIPE_WEBHOOK_SECRET = secretTest;
+    const db = require('./aide-fausse-base').creerBase({
+      livraisons: [
+        { id: 'livraison-en-attente', statut: 'publie', livreur_id: null },
+        { id: 'livraison-autorisee', statut: 'paiement_autorise', livreur_id: null },
+        { id: 'livraison-assignee', statut: 'confirme', livreur_id: 'livreur-test' }
+      ]
+    });
+    global.fetch = db.fetch;
+    for (const [index, livraison] of db.tables.livraisons.entries()) {
+      const event = {
+        id: `evt_echec_livraison_${index}`,
+        type: 'payment_intent.payment_failed',
+        data: { object: {
+          id: `pi_echec_livraison_${index}`, status: 'requires_payment_method', amount: 1250, currency: 'cad',
+          last_payment_error: { code: 'card_declined', message: 'Carte refusée' },
+          metadata: { livraison_id: livraison.id }
+        } }
+      };
+      const res = makeRes();
+      await handler(makeStripeWebhookReq(event, secretTest), res);
+      assert.equal(res._status, 200);
+      const audit = db.tables.transaction_audit_events.find(row => row.livraison_id === livraison.id);
+      assert.equal(audit.event_type, 'payment_intent_failed_webhook');
+      assert.equal(audit.status, 'requires_payment_method');
+      assert.equal(audit.evidence.event_id, event.id);
+      assert.equal(audit.evidence.failure_code, 'card_declined');
+    }
+    assert.deepEqual(db.tables.livraisons.map(row => row.statut), ['en_attente', 'paiement_autorise', 'confirme']);
+    assert.deepEqual(db.refus || [], []);
+  });
+
   test('refuse de traiter sans SUPABASE_SERVICE_KEY', async () => {
     process.env.SUPABASE_URL = 'https://fake.supabase.co';
     delete process.env.SUPABASE_SERVICE_KEY;

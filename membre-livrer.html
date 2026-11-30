@@ -2426,7 +2426,8 @@
           const adresseDepart = row.adresse_depart || '';
           const adresseArrivee = row.adresse_arrivee || '';
           const notes = row.notes || row.description || '';
-          const nomDestinataire = row.nom_destinataire || '';
+          const nomDestinataire = row.destinataire_nom || '';
+          const telephoneDestinataire = row.destinataire_tel || '';
           return `
             <div class="delivery-row" style="flex-direction:column;align-items:stretch;gap:10px">
               <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
@@ -2453,11 +2454,11 @@
                     <div style="font-weight:700;color:#5dbfff;font-size:.93rem">${esc(adresseArrivee || row.ville_arrivee || '?')}</div>
                     ${adresseArrivee && row.ville_arrivee ? `<div style="font-size:.8rem;color:#8A9BB0">${esc(row.ville_arrivee)}</div>` : ''}
                     ${nomDestinataire ? `<div style="font-size:.8rem;color:#8A9BB0;margin-top:2px">👤 ${esc(nomDestinataire)}</div>` : ''}
+                    ${telephoneDestinataire ? `<div style="font-size:.8rem;color:#8A9BB0;margin-top:2px">Téléphone&nbsp;: ${esc(telephoneDestinataire)}</div>` : ''}
                     <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px">
                       <a href="/message-livraison.html?l=${encodeURIComponent(row.id)}&avec=destinataire" style="font-size:.82rem;color:#5dbfff;font-weight:700;text-decoration:none;border:1px solid rgba(93,191,255,.4);border-radius:8px;padding:5px 10px">💬 Écrire au destinataire</a>
                       <a href="/message-livraison.html?l=${encodeURIComponent(row.id)}&avec=expediteur" style="font-size:.82rem;color:#5dbfff;font-weight:700;text-decoration:none;border:1px solid rgba(93,191,255,.4);border-radius:8px;padding:5px 10px">💬 Écrire à l’expéditeur</a>
                     </div>
-                    <div style="font-size:.72rem;color:#6d7886;margin-top:4px">Coordonnées privées : on s’écrit par la messagerie PorteàPorte.</div>
                   </div>
                 </div>
                 ${notes ? `<div style="border-top:1px solid rgba(255,255,255,.06);padding-top:8px;font-size:.82rem;color:#a8b0ba">💬 <em>${esc(notes)}</em></div>` : ''}

@@ -49,10 +49,19 @@ const {
 const { checkRateLimit, getClientIp } = require('../lib/_ratelimit');
 const M = require('../lib/_messagerie');
 const ML = require('../lib/_messagerie-livraison');
-// Le livreur ne voit plus les coordonnées du destinataire (décision de Denis, 24 nov. 2026) : messagerie seulement.
+// Le téléphone et le nom sont réservés au livreur de la mission en cours.
+const STATUTS_MISSION_ACCEPTEE = new Set([
+  'confirme', 'accepted', 'en_route', 'in_transit', 'ramasse', 'picked_up',
+  'depot_securise', 'relivraison_demandee'
+]);
+const EVT_NOTES_LIVRAISON = 'notes_livraison';
+
+function missionAcceptee(livraison, livreurId) {
+  return livraison.livreur_id === livreurId && STATUTS_MISSION_ACCEPTEE.has(livraison.statut);
+}
 function sansCoordonneesDestinataire(l) {
   const c = { ...l };
-  for (const k of ['destinataire_tel', 'destinataire_email', 'telephone_destinataire', 'email_destinataire', 'tel_destinataire']) delete c[k];
+  for (const k of ['destinataire_tel', 'destinataire_email', 'telephone_destinataire', 'email_destinataire', 'tel_destinataire', 'destinataire_nom', 'nom_destinataire']) delete c[k];
   return c;
 }
 const { adminAFaire } = require('../lib/_admin-a-faire');
@@ -75,7 +84,7 @@ function champsDistance(b) {
 }
 const ADR = require('../lib/_adresses');
 const GL = require('../lib/_grand-livre');
-const { creerCodes, lireCodes, verifierCodeReception, verifierCodeRamassage, NOM_RAMASSAGE, NOM_RECEPTION } = require('../lib/_codes-livraison');
+const { creerCodes, lireCodes, chiffrer, dechiffrer, verifierCodeReception, verifierCodeRamassage, NOM_RAMASSAGE, NOM_RECEPTION } = require('../lib/_codes-livraison');
 const { concoursFetesPublic, concoursFetesMoi, adminConcoursFetes, estDrawConcours, CONCOURS: CONCOURS_FETES } = require('../lib/_concours-fetes');
 const { promoValidate, applyPromoCode, adminPromoList, adminPromoCreate, adminPromoToggle, validateCode: validatePromoCode, computeDiscount: computePromoDiscount } = require('../lib/_promos');
 
@@ -133,7 +142,6 @@ async function createLivraison(req, res, ctx, body) {
 
   const payload = {
     expediteur_id: ctx.session.id,
-    type: body.type || 'colis',
     description: body.description || '',
     type_colis: body.type_colis || body.typeColis || 'colis',
     adresse_depart: body.adresse_depart || body.pickup_address || body.depart || '',
@@ -145,10 +153,9 @@ async function createLivraison(req, res, ctx, body) {
     date_souhaitee: body.date_souhaitee || body.date_livraison || null,
     prix_total: toNumber(body.prix_total || body.prix, 0),
     assurance_plan: body.assurance_plan || null,
-    notes: body.notes || null,
-    nom_destinataire: body.nom_destinataire || null,
-    email_destinataire: body.email_destinataire || null,
-    telephone_destinataire: body.telephone_destinataire || null,
+    destinataire_nom: body.nom_destinataire || '',
+    destinataire_email: body.email_destinataire || null,
+    destinataire_tel: body.telephone_destinataire || null,
     taille_colis: body.taille_colis || null,
     quantite_colis: Math.max(1, parseInt(body.quantite_colis) || 1),
     destinataire_dispo_jours: Array.isArray(body.destinataire_dispo_jours) && body.destinataire_dispo_jours.length ? body.destinataire_dispo_jours : null,
@@ -269,14 +276,44 @@ async function createLivraison(req, res, ctx, body) {
     });
   }
 
+  // Le journal n'a pas de clé étrangère sur livraison_id. On enregistre les notes avant
+  // de publier la livraison, pour qu'une panne du journal ne crée pas de mission sans notes.
+  const journalUrl = `${ctx.sbUrl}/rest/v1/transaction_audit_events`;
+  if (body.notes) {
+    const notesChiffrees = chiffrer(body.notes);
+    if (!notesChiffrees) return res.status(503).json({ error: 'Chiffrement des notes indisponible' });
+    payload.id = crypto.randomUUID();
+    const journal = await fetch(journalUrl, {
+      method: 'POST',
+      headers: sbHeaders(ctx.sbKey, 'return=minimal'),
+      body: JSON.stringify({
+        livraison_id: payload.id,
+        user_id: null,
+        actor_id: ctx.session.id,
+        event_type: EVT_NOTES_LIVRAISON,
+        status: 'enregistre',
+        evidence: { notes_c: notesChiffrees }
+      })
+    }).catch(() => null);
+    if (!journal?.ok) return res.status(503).json({ error: 'Enregistrement des notes indisponible' });
+  }
+
   const insert = await insertWithSchemaFallback(
     `${ctx.sbUrl}/rest/v1/livraisons`,
     sbHeaders(ctx.sbKey),
     payload,
-    ['description', 'type_colis', 'poids_kg', 'valeur_declaree', 'date_souhaitee', 'assurance_plan', 'notes', 'nom_destinataire', 'email_destinataire', 'telephone_destinataire', 'taille_colis', 'quantite_colis', 'destinataire_dispo_jours', 'destinataire_dispo_debut', 'destinataire_dispo_fin']
+    ['description', 'type_colis', 'poids_kg', 'valeur_declaree', 'date_souhaitee', 'assurance_plan', 'taille_colis', 'quantite_colis', 'destinataire_dispo_jours', 'destinataire_dispo_debut', 'destinataire_dispo_fin']
   );
 
-  if (!insert.ok) return res.status(400).json({ error: 'Creation livraison impossible', details: insert.data });
+  if (!insert.ok) {
+    if (payload.id) {
+      await fetch(`${journalUrl}?livraison_id=eq.${payload.id}&event_type=eq.${EVT_NOTES_LIVRAISON}`, {
+        method: 'DELETE',
+        headers: sbHeaders(ctx.sbKey, 'return=minimal')
+      }).catch(() => null);
+    }
+    return res.status(400).json({ error: 'Creation livraison impossible', details: insert.data });
+  }
   const data = insert.data;
   const livraison = Array.isArray(data) ? data[0] : data;
   if (livraison?.id) await noterPlan(ctx, livraison.id, planReel, ctx.session.id);
@@ -372,10 +409,10 @@ async function createLivraison(req, res, ctx, body) {
   }
 
   // Email automatique au destinataire avec son code + lien confirmation
-  if (receptionCode && payload.email_destinataire) {
+  if (receptionCode && payload.destinataire_email) {
     callNotifier('code_destinataire', {
-      destinataire_email: payload.email_destinataire,
-      destinataire_nom:   payload.nom_destinataire || '',
+      destinataire_email: payload.destinataire_email,
+      destinataire_nom:   payload.destinataire_nom || '',
       expediteur_nom:     ctx.profile?.prenom || '',
       recipient_code:     receptionCode,
       ville_depart:       livraison?.ville_depart || payload.ville_depart || '',
@@ -557,7 +594,9 @@ async function assignDriver(req, res, ctx, body) {
     console.error('[assignDriver] notifier code error:', e.message);
   }
 
-  return res.status(200).json({ success: true, livraison: Array.isArray(data) ? data[0] : data });
+  const assignee = Array.isArray(data) ? data[0] : data;
+  const visible = assignee && !admin && !owner ? sansCoordonneesDestinataire(assignee) : assignee;
+  return res.status(200).json({ success: true, livraison: visible });
 }
 
 // ── STRIPE IDENTITY (KYC automatique) ──
@@ -744,7 +783,7 @@ async function destinataireClaimAccount(req, res, ctx, body) {
 
 async function destinataireLivraisons(req, res, ctx) {
   const userEmail = (ctx.session.email || '').toLowerCase();
-  const filter = `or=(destinataire_user_id.eq.${ctx.session.id},destinataire_email.eq.${encodeURIComponent(userEmail)},email_destinataire.eq.${encodeURIComponent(userEmail)})`;
+  const filter = `or=(destinataire_user_id.eq.${ctx.session.id},destinataire_email.eq.${encodeURIComponent(userEmail)})`;
   const r = await fetch(`${ctx.sbUrl}/rest/v1/livraisons?${filter}&select=id,code,statut,ville_depart,ville_arrivee,type_colis,taille_colis,prix_total,cree_le,expediteur_id,livreur_id,recipient_confirmed_at&order=cree_le.desc&limit=50`, {
     headers: sbHeaders(ctx.sbKey)
   });
@@ -2227,8 +2266,27 @@ async function myDriverLivraisons(req, res, ctx) {
     const pr = await fetch(`${ctx.sbUrl}/rest/v1/profiles?id=in.(${ids})&select=id,prenom,nom,photo_url,score_confiance`, { headers: sbHeaders(ctx.sbKey) });
     if (pr.ok) { (await pr.json()).forEach(p => { expProfiles[p.id] = p; }); }
   }
+  const idsActifs = safeIds(livraisons.filter(l => missionAcceptee(l, ctx.session.id)).map(l => l.id));
+  const notes = new Map();
+  if (idsActifs.length) {
+    const nr = await fetch(
+      `${ctx.sbUrl}/rest/v1/transaction_audit_events?livraison_id=in.(${idsActifs.join(',')})&event_type=eq.${EVT_NOTES_LIVRAISON}&select=livraison_id,evidence`,
+      { headers: sbHeaders(ctx.sbKey) }
+    ).catch(() => null);
+    if (nr?.ok) {
+      for (const event of await nr.json()) {
+        notes.set(event.livraison_id, dechiffrer(event.evidence?.notes_c));
+      }
+    }
+  }
+  res.setHeader('Cache-Control', 'private, no-store');
   const enriched = livraisons.map(l => ({
-    ...(roleIn(ctx.profile, ['admin']) ? l : sansCoordonneesDestinataire(l)),
+    ...(admin ? l : sansCoordonneesDestinataire(l)),
+    ...(missionAcceptee(l, ctx.session.id) ? {
+      destinataire_nom: l.destinataire_nom,
+      destinataire_tel: l.destinataire_tel,
+      notes: notes.get(l.id) || null
+    } : {}),
     expediteur_profile: l.expediteur_id ? (expProfiles[l.expediteur_id] || null) : null
   }));
 

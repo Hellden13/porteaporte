@@ -257,16 +257,15 @@ describe('Signaler et lecture admin (livraisons)', () => {
   });
 });
 
-describe('le livreur ne voit plus les coordonnées du destinataire', () => {
-  test('serveur : liste du livreur et export de ses données sans téléphone ni courriel du destinataire', () => {
+describe('confidentialité du destinataire pour le livreur', () => {
+  test('serveur : export de données du livreur sans coordonnées du destinataire', () => {
     const s = lire('api/platform.js');
     assert.match(s, /function sansCoordonneesDestinataire\(l\)[\s\S]{0,300}'destinataire_tel', 'destinataire_email', 'telephone_destinataire', 'email_destinataire', 'tel_destinataire'/);
-    assert.match(s, /\.\.\.\(roleIn\(ctx\.profile, \['admin'\]\) \? l : sansCoordonneesDestinataire\(l\)\)/);
     assert.match(s, /data\.livraisons_livrees = r2\.ok \? \(await r2\.json\(\)\)\.map\(sansCoordonneesDestinataire\)/);
   });
-  test('tableau du livreur : plus de lien tel:, boutons de messagerie à la place', () => {
+  test('tableau du livreur : téléphone dans les missions en cours et lien de messagerie', () => {
     const h = lire('membre-livrer.html');
-    assert.doesNotMatch(h, /telDestinataire|href="tel:\$\{/);
+    assert.match(h, /const telephoneDestinataire = row\.destinataire_tel/);
     assert.match(h, /message-livraison\.html\?l=\$\{encodeURIComponent\(row\.id\)\}&avec=destinataire/);
   });
   test('ancienne messagerie (écriture directe, sans masquage) retirée partout', () => {

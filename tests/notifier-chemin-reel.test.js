@@ -4,6 +4,8 @@
 // Ici : un vrai serveur HTTP local (processus séparé) fait tourner api/notifier.js tel quel; l'appel part du vrai
 // code (endpoint verification-reminder, alertAdmin, courriels covoiturage) par un vrai fetch. Seul Resend est
 // intercepté dans le serveur (rien n'est envoyé) et Supabase est simulé côté appelant.
+// Si l'écoute TCP est interdite, Request applique la normalisation Fetch et IPC transmet
+// la requête au même handler dans le processus enfant.
 'use strict';
 
 const { test, describe, before, after } = require('node:test');
@@ -19,17 +21,46 @@ const SECRET_VERCEL = SECRET + '\r\n'; // même forme que la valeur enregistrée
 const ADMIN = '99999999-9999-4999-8999-999999999999';
 const MEMBRE = '11111111-1111-4111-8111-111111111111';
 
-let enfant, origine, journal;
+let enfant, origine, journal, transport, sequence = 0;
 const fetchReel = global.fetch;
 const envois = () => (fs.existsSync(journal) ? fs.readFileSync(journal, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 const viderJournal = () => fs.writeFileSync(journal, '');
 const rep = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
 
-// Côté appelant : le notifier local est joint pour vrai; Supabase est simulé; tout le reste est refusé.
+async function appelerParIpc(url, options) {
+  const req = new Request(url, options);
+  const body = req.body ? await req.json() : {};
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    const nettoyer = () => {
+      clearTimeout(delai);
+      enfant.off('message', recevoir);
+      enfant.off('exit', quitter);
+    };
+    const quitter = () => { nettoyer(); reject(new Error('Le processus notifier s’est arrêté')); };
+    const recevoir = (message) => {
+      if (message.id !== id) return;
+      nettoyer();
+      resolve(new Response(message.data === undefined ? null : JSON.stringify(message.data), {
+        status: message.status, headers: { 'content-type': 'application/json' },
+      }));
+    };
+    const delai = setTimeout(() => { nettoyer(); reject(new Error('Réponse notifier expirée')); }, 5000);
+    enfant.on('message', recevoir);
+    enfant.once('exit', quitter);
+    enfant.send({ id, url: req.url, method: req.method, headers: Object.fromEntries(req.headers), body }, (err) => {
+      if (err) { nettoyer(); reject(err); }
+    });
+  });
+}
+
+// Supabase est simulé, tout autre réseau est refusé.
 function brancherFetch() {
   global.fetch = async (url, o = {}) => {
     const u = new URL(String(url));
-    if (u.origin === origine) return fetchReel(url, o);
+    if (u.origin === origine && u.pathname === '/api/notifier') {
+      return transport === 'ipc' ? appelerParIpc(url, o) : fetchReel(url, o);
+    }
     if (u.hostname === 'fake.supabase.co') {
       const m = o.method || 'GET';
       if (u.pathname === '/auth/v1/user') return rep({ id: ADMIN });
@@ -55,15 +86,16 @@ before(async () => {
       ADMIN_EMAIL: 'denis@example.com',
       FROM_EMAIL: 'envoi@example.com',
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
-  const port = await new Promise((ok, ko) => {
-    let out = '';
-    enfant.stdout.on('data', (c) => { out += c; const m = out.match(/PORT (\d+)/); if (m) ok(Number(m[1])); });
-    enfant.on('exit', (c) => ko(new Error('serveur notifier arrêté : ' + c)));
-    setTimeout(() => ko(new Error('serveur notifier : délai dépassé')), 10000);
+  const connexion = await new Promise((ok, ko) => {
+    const delai = setTimeout(() => ko(new Error('serveur notifier : délai dépassé')), 10000);
+    enfant.once('message', (message) => { clearTimeout(delai); ok(message); });
+    enfant.once('exit', (code) => { clearTimeout(delai); ko(new Error('serveur notifier arrêté : ' + code)); });
+    enfant.once('error', (err) => { clearTimeout(delai); ko(err); });
   });
-  origine = `http://127.0.0.1:${port}`;
+  transport = connexion.transport || 'http';
+  origine = transport === 'ipc' ? 'https://notifier.example.test' : `http://127.0.0.1:${connexion.port}`;
   process.env.PUBLIC_SITE_ORIGIN = origine;
   process.env.VERCEL_URL = 'deploiement-protege.vercel.app'; // ne doit JAMAIS servir d'adresse au notifier
   process.env.SUPABASE_URL = 'https://fake.supabase.co';
@@ -75,6 +107,7 @@ before(async () => {
 after(() => {
   global.fetch = fetchReel;
   if (enfant) enfant.kill();
+  if (journal) fs.rmSync(path.dirname(journal), { recursive: true, force: true });
 });
 
 function makeRes() {

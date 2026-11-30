@@ -319,9 +319,10 @@ module.exports = async function handler(req, res) {
 
     const livraisonId = obj.metadata?.livraison_id;
     if (livraisonId) {
+      // Un échec ancien ne doit pas annuler une autorisation ou une assignation plus récente.
       await requireOk(await sbPatch(sbUrl, sbKey, 'livraisons',
-        `id=eq.${encodeURIComponent(livraisonId)}`,
-        { statut: 'payment_failed' }), 'delivery failed webhook patch');
+        `id=eq.${encodeURIComponent(livraisonId)}&livreur_id=is.null&statut=in.(en_attente,publie,offre_recue)`,
+        { statut: 'en_attente' }), 'delivery failed webhook patch');
 
       await requireOk(await sbPost(sbUrl, sbKey, 'transaction_audit_events', {
         livraison_id: livraisonId,

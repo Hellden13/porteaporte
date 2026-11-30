@@ -34,4 +34,20 @@ const serveur = http.createServer((req, res) => {
     catch (e) { res.writeHead(500); res.end(JSON.stringify({ error: e.message })); }
   });
 });
-serveur.listen(0, '127.0.0.1', () => { process.stdout.write('PORT ' + serveur.address().port + '\n'); });
+// Le transport IPC conserve un processus séparé quand le bac à sable interdit le port.
+serveur.on('error', (erreur) => {
+  if (!['EPERM', 'EACCES'].includes(erreur.code) || !process.send) throw erreur;
+  process.on('message', async ({ id, url, method, headers, body }) => {
+    const res = {
+      statusCode: 200,
+      setHeader() { return this; },
+      status(code) { this.statusCode = code; return this; },
+      json(data) { process.send({ id, status: this.statusCode, data }); return this; },
+      end() { process.send({ id, status: this.statusCode }); return this; },
+    };
+    try { await notifier({ method, url, headers, body }, res); }
+    catch (e) { process.send({ id, status: 500, data: { error: e.message } }); }
+  });
+  process.send({ transport: 'ipc' });
+});
+serveur.listen(0, '127.0.0.1', () => { process.send({ port: serveur.address().port }); });
