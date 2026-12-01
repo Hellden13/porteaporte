@@ -189,7 +189,8 @@ function makeRes() {
 }
 const DRAW = 'd0000000-0000-4000-8000-000000000001';
 
-function base({ moi = U(50), role = 'admin', concours = true, gagnant = null, verrouOk = true, sourceKo = null, theme = null, profils = [], comptes = [], session = {}, profilMoi = {} } = {}) {
+function base({ moi = U(50), role = 'admin', concours = true, gagnant = null, verrouOk = true, sourceKo = null, theme = null, profils = [], comptes = [], session = {}, profilMoi = {}, admins = null, livraisons = null, bookings = null, rides = null } = {}) {
+  const listeAdmins = admins || (role === 'admin' ? [moi] : []);
   const ecritures = [];
   const fetchImpl = async (url, o = {}) => {
     const m = o.method || 'GET';
@@ -198,6 +199,7 @@ function base({ moi = U(50), role = 'admin', concours = true, gagnant = null, ve
     if (sourceKo && url.includes(sourceKo)) return rep({}, false, 500);
     if (url.includes('/auth/v1/admin/users')) return rep({ users: comptes });
     if (url.includes('/rest/v1/profiles?select=id,prenom,nom,email,role,suspendu,email_verified,created_at')) return rep(profils);
+    if (url.includes('/rest/v1/profiles?role=eq.admin')) return rep(listeAdmins.map((id) => ({ id, role: 'admin' })));
     if (url.includes('/rpc/check_rate_limit')) return rep(true);
     if (sourceKo && url.includes(sourceKo)) return rep({}, false, 500);
     if (url.includes('/rest/v1/monthly_draws') && m === 'PATCH') return verrouOk ? rep([{ id: DRAW, status: 'completed' }]) : rep([]);
@@ -211,6 +213,9 @@ function base({ moi = U(50), role = 'admin', concours = true, gagnant = null, ve
     if (url.includes('/rest/v1/draw_winners') && m === 'GET') return rep(gagnant ? [gagnant] : []);
     if (url.includes('/rest/v1/draw_entries') && m === 'GET') return rep([{ user_id: U(7) }]);
     if (url.includes('/rest/v1/transaction_audit_events') && m === 'GET') return rep(theme ? [{ status: theme }] : []);
+    if (url.includes('/rest/v1/livraisons') && livraisons) return rep(livraisons);
+    if (url.includes('/rest/v1/ride_bookings') && bookings) return rep(bookings);
+    if (url.includes('/rest/v1/rides') && rides) return rep(rides);
     if (url.includes('/rest/v1/livraisons')) return rep([{ id: 'l1', expediteur_id: U(1), statut: 'payee', livre_le: DANS }, { id: 'l2', expediteur_id: U(1), statut: 'payee', livre_le: DANS }]);
     if (url.includes('/rest/v1/litiges')) return rep([]);
     if (url.includes('/rest/v1/ride_bookings')) return rep([{ id: 'b1', ride_id: 'r1', passenger_id: U(2), status: 'paye', payment_status: 'succeeded', paid_at: DANS }]);
@@ -897,5 +902,119 @@ describe('lancement par l\'admin → endpoint public (même source, cache ≤ 60
     assert.ok(s > 0 && s <= 60, `s-maxage=${s}`);
     assert.equal(navigateur, 0);
     assert.doesNotMatch(cc, /stale-while-revalidate|stale-if-error/);
+  });
+});
+
+// ─── Admin = l'Organisateur (règlement art. 3) : jamais de participation (bogue du 1er déc. 2026) ──────────
+describe('admin exclu du concours : 0 d\'inscription ET 0 du service', () => {
+  const OK = '2026-09-01T12:00:00Z';
+  const ADMIN = U(50);
+  // L'admin conduit r1 (passager U(2)) et expédie l1 (payée) ; il est aussi passager de r2 (conducteur U(3)).
+  const service = {
+    livraisons: [{ id: 'l1', expediteur_id: ADMIN, statut: 'payee', livre_le: DANS }, { id: 'l2', expediteur_id: U(1), statut: 'payee', livre_le: DANS }],
+    bookings: [
+      { id: 'b1', ride_id: 'r1', passenger_id: U(2), status: 'paye', payment_status: 'succeeded', paid_at: DANS },
+      { id: 'b2', ride_id: 'r2', passenger_id: ADMIN, status: 'paye', payment_status: 'succeeded', paid_at: DANS },
+    ],
+    rides: [{ id: 'r1', driver_id: ADMIN }, { id: 'r2', driver_id: U(3) }],
+  };
+  const profils = [
+    { id: U(1), prenom: 'Ana', nom: 'B', email: 'ana@gmail.com', role: 'expediteur', suspendu: false, created_at: OK },
+    { id: U(2), prenom: 'Bo', nom: 'C', email: 'bo@gmail.com', role: 'expediteur', suspendu: false, created_at: OK },
+    { id: U(3), prenom: 'Cy', nom: 'D', email: 'cy@gmail.com', role: 'chauffeur', suspendu: false, created_at: OK },
+    { id: ADMIN, prenom: 'Denis', nom: 'Admin', email: 'denis@gmail.com', role: 'admin', suspendu: false, created_at: OK },
+  ];
+  const comptes = profils.map((p) => ({ id: p.id, email: p.email, created_at: OK, email_confirmed_at: OK }));
+
+  test('calcul : admin avec trajets (conducteur et passager) et livraison payés → 0 ; les autres gardent les leurs', () => {
+    const r = C.calculerParticipations({ ...service, litiges: [], reports: [], admins: [ADMIN] }, { debut: DEBUT, fin: C.CONCOURS.fin });
+    assert.equal(r.find((p) => p.user_id === ADMIN), undefined);
+    const par = Object.fromEntries(r.map((p) => [p.user_id, [p.total, p.livraisons, p.trajets_passager, p.trajets_conducteur]]));
+    assert.deepEqual(par[U(2)], [1, 0, 1, 0], 'le passager de l\'admin garde sa participation');
+    assert.deepEqual(par[U(3)], [1, 0, 0, 1], 'le conducteur de l\'admin garde la sienne');
+    assert.deepEqual(par[U(1)], [1, 1, 0, 0]);
+  });
+
+  test('calcul : rôle admin connu par les membres seulement (sans liste d\'admins) → 0 aussi', () => {
+    const membres = profils.map((p) => ({ ...p, email_confirmed_at: OK }));
+    const r = C.calculerParticipations({ ...service, litiges: [], reports: [], membres }, { debut: DEBUT, fin: C.CONCOURS.fin });
+    assert.equal(r.find((p) => p.user_id === ADMIN), undefined);
+    assert.equal(r.find((p) => p.user_id === U(2)).total, 2); // inscription + passager de l'admin
+  });
+
+  test('admin-concours-fetes (liste, draw_entries, CSV) : l\'admin n\'apparaît nulle part', async () => {
+    const sb = base({ profils, comptes, ...service });
+    const res = await appel(sb, 'admin-concours-fetes', { mode: 'liste' });
+    assert.equal(res._status, 200);
+    const par = Object.fromEntries(res._body.participants.map((p) => [p.user_id, p.total]));
+    assert.equal(par[ADMIN], undefined);
+    assert.deepEqual(par, { [U(1)]: 2, [U(2)]: 2, [U(3)]: 2 });
+    const up = sb.ecritures.find((e) => e.m === 'POST' && e.url.includes('/draw_entries'));
+    assert.ok(!up.body.some((l) => l.user_id === ADMIN));
+    const csv = await appel(base({ profils, comptes, ...service }), 'admin-concours-fetes', { mode: 'csv' });
+    assert.doesNotMatch(String(csv._body), /denis@gmail\.com|Denis/);
+  });
+
+  test('tirage : l\'admin ne peut jamais gagner, quel que soit le nombre tiré', async () => {
+    Date.now = () => Date.parse('2027-01-02T10:00:00-05:00');
+    for (let i = 0; i < 30; i++) {
+      const sb = base({ profils, comptes, ...service });
+      const res = await appel(sb, 'admin-concours-fetes', { mode: 'tirer' });
+      assert.equal(res._status, 200, JSON.stringify(res._body));
+      assert.notEqual(res._body.gagnant.user_id, ADMIN);
+      assert.equal(res._body.preuve.total_participations, 6);
+    }
+  });
+
+  test('tirage : seul l\'admin a fait des trajets et livraisons → aucune participation, tirage impossible', async () => {
+    Date.now = () => Date.parse('2027-01-02T10:00:00-05:00');
+    const seul = { livraisons: [service.livraisons[0]], bookings: [], rides: [{ id: 'r1', driver_id: ADMIN }] };
+    const sb = base({ profils: [profils[3]], comptes: [comptes[3]], ...seul });
+    const res = await appel(sb, 'admin-concours-fetes', { mode: 'tirer' });
+    assert.equal(res._status, 409);
+    assert.match(res._body.error, /Aucune participation validée/);
+    assert.ok(!sb.ecritures.some((e) => /draw_winners|monthly_draws/.test(e.url)));
+  });
+
+  test('liste des admins illisible : erreur, rien d\'enregistré ni tiré (échec fermé)', async () => {
+    Date.now = () => Date.parse('2027-01-02T10:00:00-05:00');
+    const sb = base({ profils, comptes, ...service, sourceKo: '/rest/v1/profiles?role=eq.admin' });
+    for (const mode of ['liste', 'csv', 'tirer']) assert.equal((await appel(sb, 'admin-concours-fetes', { mode }))._status, 502, mode);
+    assert.ok(!sb.ecritures.some((e) => /draw_entries|draw_winners|monthly_draws/.test(e.url)));
+    const moi = await appel(base({ moi: U(2), role: 'expediteur', ...service, sourceKo: '/rest/v1/profiles?role=eq.admin' }), 'concours-fetes-moi');
+    assert.equal(moi._status, 502);
+  });
+
+  test('concours-fetes-moi de l\'admin : organisateur, 0 participation', async () => {
+    const res = await appel(base({ ...service, session: { email: 'denis@gmail.com', created_at: OK, email_confirmed_at: OK } }), 'concours-fetes-moi');
+    assert.equal(res._status, 200);
+    assert.equal(res._body.organisateur, true);
+    assert.deepEqual([res._body.participations, res._body.inscription, res._body.service, res._body.suspendues], [0, 0, 0, 0]);
+  });
+
+  test('concours-fetes-moi du passager de l\'admin : sa participation compte toujours', async () => {
+    const res = await appel(base({ moi: U(2), role: 'expediteur', ...service, session: { email: 'bo@gmail.com', created_at: OK, email_confirmed_at: OK } }), 'concours-fetes-moi');
+    assert.equal(res._status, 200);
+    assert.equal(res._body.organisateur, undefined);
+    assert.deepEqual([res._body.participations, res._body.inscription, res._body.service, res._body.detail.trajets_passager], [2, 1, 1, 1]);
+  });
+
+  test('tableau de bord de l\'admin : « En tant qu\'organisateur… », aucun lien pour vérifier le courriel', () => {
+    const html = lire('membre-accueil.html');
+    const ctx = { Number, Math };
+    vm.createContext(ctx);
+    vm.runInContext(html.slice(html.indexOf('  function texteParticipationsFetes('), html.indexOf('  async function loadConcoursFetes(')), ctx);
+    const t = ctx.texteParticipationsFetes({ lance: true, organisateur: true, participations: 0, inscription: 0 });
+    assert.equal(t.titre, '🎄 En tant qu\'organisateur, tu ne participes pas au tirage des Fêtes.');
+    assert.doesNotMatch(t.titre + t.sous, /Tu as|courriel|participation d'inscription/);
+  });
+
+  test('compte encans : toujours exclu (inscription et service)', () => {
+    const ENCANS = 'efff77a6-615f-4120-a189-b842de8d75e7';
+    const r = C.calculerParticipations({
+      livraisons: [{ id: 'l9', expediteur_id: ENCANS, statut: 'payee', livre_le: DANS }], litiges: [], bookings: [], rides: [], reports: [], admins: [],
+      membres: [{ id: ENCANS, email: 'encans@gmail.com', role: 'expediteur', suspendu: false, created_at: OK, email_confirmed_at: OK }],
+    }, { debut: DEBUT, fin: C.CONCOURS.fin });
+    assert.deepEqual(r, []);
   });
 });

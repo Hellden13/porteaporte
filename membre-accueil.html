@@ -653,6 +653,8 @@
   // ─── Concours des Fêtes : « Tu as X participations au tirage des Fêtes » ──────
   // « 1 participation pour ton inscription + X grâce à tes livraisons et trajets » (Denis, 22 nov. 2026).
   function texteParticipationsFetes(d) {
+    // Admin = l'Organisateur (règlement art. 3) : aucune participation, aucun lien pour vérifier le courriel.
+    if (d && d.organisateur) return { titre: '🎄 En tant qu\'organisateur, tu ne participes pas au tirage des Fêtes.', sous: '' };
     const n = Number(d && d.participations) || 0;
     const insc = Number(d && d.inscription) > 0 ? 1 : 0;
     const service = Math.max(n - insc, 0);
